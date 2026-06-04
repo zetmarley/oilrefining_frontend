@@ -1,13 +1,15 @@
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '/backend-api';
 const ACCESS_TOKEN_KEY = 'operator_bear_access';
 const REFRESH_TOKEN_KEY = 'operator_bear_refresh';
+const PERSISTENT_CACHE_PREFIX = 'operator_bear_cache_v2_';
+const PERSISTENT_CACHE_KEYS = new Set(['weather', 'markets', 'news']);
 const pageCache = new Map();
 
 const CACHE_TTL = {
   measurements: 5 * 60 * 1000,
   directories: 5 * 60 * 1000,
   weather: 2 * 60 * 60 * 1000,
-  markets: 6 * 60 * 60 * 1000,
+  markets: 12 * 60 * 60 * 1000,
   news: 2 * 60 * 60 * 1000
 };
 
@@ -105,12 +107,12 @@ export async function fetchMarketQuotes() {
     const usdRub = Number(data.USD);
     const eurRub = Number(data.EUR);
     const brentUsd = Number(data.Brent);
-    const goldRub = Number(data.Gold);
+    const goldRubPerGram = Number(data.Gold) / 31.1034768;
 
     return [
       { name: 'Доллар', value: `${formatNumber(usdRub)} RUB`, change: 'API' },
       { name: 'Евро', value: `${formatNumber(eurRub)} RUB`, change: 'API' },
-      { name: 'Золото', value: `${formatNumber(goldRub)} RUB/г`, change: 'API' },
+      { name: 'Золото', value: `${formatNumber(goldRubPerGram)} RUB/г`, change: 'API' },
       { name: 'Brent', value: `${formatNumber(brentUsd)} USD/барр.`, change: 'API' }
     ];
   });
@@ -135,8 +137,16 @@ export function getCachedWeatherSummary() {
   return getCachedValue('weather', CACHE_TTL.weather);
 }
 
+export function getCachedWeatherUpdatedAt() {
+  return getCachedSavedAt('weather', CACHE_TTL.weather);
+}
+
 export function getCachedMarketQuotes() {
   return getCachedValue('markets', CACHE_TTL.markets);
+}
+
+export function getCachedMarketQuotesUpdatedAt() {
+  return getCachedSavedAt('markets', CACHE_TTL.markets);
 }
 
 export function getCachedNews() {
@@ -199,10 +209,12 @@ function cached(key, ttl, loader) {
 
   const promise = loader()
     .then((value) => {
-      pageCache.set(key, {
+      const entry = {
         value,
         savedAt: Date.now()
-      });
+      };
+      pageCache.set(key, entry);
+      writePersistentCache(key, entry);
       return value;
     })
     .catch((error) => {
@@ -219,18 +231,82 @@ function cached(key, ttl, loader) {
 }
 
 function getCachedValue(key, ttl) {
-  const entry = pageCache.get(key);
+  const entry = getCacheEntry(key, ttl);
 
-  if (!entry || entry.value === undefined) {
-    return undefined;
-  }
-
-  if (Date.now() - entry.savedAt > ttl) {
-    pageCache.delete(key);
+  if (!entry) {
     return undefined;
   }
 
   return entry.value;
+}
+
+function getCachedSavedAt(key, ttl) {
+  const entry = getCacheEntry(key, ttl);
+
+  return entry ? new Date(entry.savedAt).toISOString() : '';
+}
+
+function getCacheEntry(key, ttl) {
+  const memoryEntry = pageCache.get(key);
+
+  if (isFreshCacheEntry(memoryEntry, ttl)) {
+    return memoryEntry;
+  }
+
+  if (memoryEntry) {
+    pageCache.delete(key);
+  }
+
+  const persistentEntry = readPersistentCache(key);
+
+  if (isFreshCacheEntry(persistentEntry, ttl)) {
+    pageCache.set(key, persistentEntry);
+    return persistentEntry;
+  }
+
+  if (persistentEntry) {
+    removePersistentCache(key);
+  }
+
+  return null;
+}
+
+function isFreshCacheEntry(entry, ttl) {
+  return Boolean(entry?.value !== undefined && entry.savedAt && Date.now() - entry.savedAt <= ttl);
+}
+
+function readPersistentCache(key) {
+  if (!PERSISTENT_CACHE_KEYS.has(key)) {
+    return null;
+  }
+
+  try {
+    const rawValue = localStorage.getItem(`${PERSISTENT_CACHE_PREFIX}${key}`);
+    return rawValue ? JSON.parse(rawValue) : null;
+  } catch (error) {
+    removePersistentCache(key);
+    return null;
+  }
+}
+
+function writePersistentCache(key, entry) {
+  if (!PERSISTENT_CACHE_KEYS.has(key)) {
+    return;
+  }
+
+  try {
+    localStorage.setItem(`${PERSISTENT_CACHE_PREFIX}${key}`, JSON.stringify(entry));
+  } catch (error) {
+    removePersistentCache(key);
+  }
+}
+
+function removePersistentCache(key) {
+  if (!PERSISTENT_CACHE_KEYS.has(key)) {
+    return;
+  }
+
+  localStorage.removeItem(`${PERSISTENT_CACHE_PREFIX}${key}`);
 }
 
 function asArray(data) {
@@ -244,11 +320,16 @@ function asArray(data) {
 function normalizeMeasurementData(data) {
   const subdivisionsById = new Map(data.subdivisions.map((item) => [item.id, item]));
   const territoriesById = new Map(data.territories.map((item) => [item.id, item]));
+  const brigadesById = new Map(data.brigades.map((item) => [item.id, item]));
   const positionsById = new Map(data.positions.map((item) => [item.id, item]));
+  const assignmentsByTerritoryId = new Map(data.assignments.map((item) => [item.territory, item]));
 
   const normalizeInstrument = (item) => {
     const position = positionsById.get(item.position);
     const subdivision = subdivisionsById.get(item.subdivision);
+    const territory = territoriesById.get(position?.territory);
+    const assignment = assignmentsByTerritoryId.get(position?.territory);
+    const brigade = brigadesById.get(assignment?.brigade);
 
     return {
       id: item.id,
@@ -257,6 +338,7 @@ function normalizeMeasurementData(data) {
       author: item.author,
       division: subdivision?.name || String(item.subdivision || ''),
       place: position?.name || `Позиция #${item.position}`,
+      brigade: formatBrigadeName(brigade?.name, territory),
       nextCheck: item.next_verification_date,
       serial: item.serial_number,
       scale: item.scale,
@@ -277,6 +359,8 @@ function normalizeMeasurementData(data) {
     positions: data.positions.map((item) => {
       const subdivision = subdivisionsById.get(item.subdivision);
       const territory = territoriesById.get(item.territory);
+      const assignment = assignmentsByTerritoryId.get(item.territory);
+      const brigade = brigadesById.get(assignment?.brigade);
 
       return {
         id: item.id,
@@ -285,6 +369,7 @@ function normalizeMeasurementData(data) {
         territoryId: item.territory,
         division: subdivision?.name || String(item.subdivision || ''),
         group: mapTerritoryGroup(territory?.territory_type),
+        brigade: formatBrigadeName(brigade?.name, territory),
         territory: territory?.name || `Территория #${item.territory}`,
         type: item.device_type === 'thermometer' ? 'для термометров' : 'для манометров',
         author: item.author
@@ -308,21 +393,35 @@ export function normalizeDirectories(data, maps = {}) {
       id: item.id,
       name: item.name,
       group: mapTerritoryGroup(item.territory_type),
+      territoryType: item.territory_type,
+      subdivisionId: item.subdivision,
       subdivision: subdivisionsById.get(item.subdivision)?.name || `Подразделение #${item.subdivision}`,
       author: item.author
     })),
     brigades: data.brigades.map((item) => ({
       id: item.id,
       name: item.name,
+      subdivisionId: item.subdivision,
       subdivision: subdivisionsById.get(item.subdivision)?.name || `Подразделение #${item.subdivision}`,
       author: item.author
     })),
-    assignments: data.assignments.map((item) => ({
-      id: item.id,
-      brigade: brigadesById.get(item.brigade)?.name || `Бригада #${item.brigade}`,
-      territory: territoriesById.get(item.territory)?.name || `Территория #${item.territory}`,
-      author: item.author
-    }))
+    assignments: data.assignments.map((item) => {
+      const brigade = brigadesById.get(item.brigade);
+      const territory = territoriesById.get(item.territory);
+      const subdivision = subdivisionsById.get(territory?.subdivision || brigade?.subdivision);
+
+      return {
+        id: item.id,
+        brigadeId: item.brigade,
+        territoryId: item.territory,
+        subdivisionId: territory?.subdivision || brigade?.subdivision,
+        subdivision: subdivision?.name || 'Н/Д',
+        brigade: formatBrigadeName(brigade?.name || `Бригада #${item.brigade}`, territory),
+        territory: territory?.name || `Территория #${item.territory}`,
+        group: mapTerritoryGroup(territory?.territory_type),
+        author: item.author
+      };
+    })
   };
 }
 
@@ -336,6 +435,25 @@ function mapTerritoryGroup(value) {
   };
 
   return groups[value] || value || 'Без группы';
+}
+
+function formatBrigadeName(value, territory) {
+  if (territory?.territory_type === 'GENERAL') {
+    return 'Общая';
+  }
+
+  if (!value) {
+    return 'Не назначена';
+  }
+
+  const text = String(value).trim();
+  const number = text.match(/\d+/);
+
+  if (number) {
+    return number[0];
+  }
+
+  return text.replace(/^(УГОДТ|ОЗХ|УПВ)\s+/i, '').replace(/^Бригада\s+/i, '');
 }
 
 function windDegToDirection(deg) {
